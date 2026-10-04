@@ -28,6 +28,7 @@ class UsbIrTransmitter private constructor(
 
     @Volatile
     private var closed: Boolean = false
+    val isClosed: Boolean get() = closed
 
     private val readUntilMs = AtomicLong(0)
     private var readerJob: Job? = null

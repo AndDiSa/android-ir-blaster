@@ -32,7 +32,10 @@ class UsbDiscoveryManager(
   }
 
   fun openTransmitter(device: UsbDevice, deadlineMs: Long = Long.MAX_VALUE): UsbIrTransmitter? {
-    val lease = UsbDeviceAccess.reserve(device.deviceName) ?: return null
+    val lease = UsbDeviceAccess.reserve(device.deviceName) ?: run {
+      Log.w(TAG, "openTransmitter: device ${device.deviceName} is already reserved in UsbDeviceAccess")
+      return null
+    }
     var opened: UsbIrTransmitter? = null
     try {
       opened = openReservedTransmitter(device, deadlineMs)
@@ -70,11 +73,17 @@ class UsbDiscoveryManager(
       for (pair in pairs) {
         if (SystemClock.uptimeMillis() >= deadlineMs) return null
         val conn: UsbDeviceConnection = usb.openDevice(device) ?: run {
-          Log.w(TAG, "openDevice() returned null")
+          Log.w(TAG, "openDevice() returned null for ${device.deviceName}")
           return null
         }
 
-        if (!conn.claimInterface(intf, true)) {
+        var claimed = conn.claimInterface(intf, true)
+        if (!claimed) {
+          Log.w(TAG, "claimInterface failed on initial attempt for IF=${intf.id}, waiting 80ms to retry...")
+          SystemClock.sleep(80L)
+          claimed = conn.claimInterface(intf, true)
+        }
+        if (!claimed) {
           Log.w(
             TAG,
             "claimInterface failed if=${intf.id} class=${intf.interfaceClass} sub=${intf.interfaceSubclass} proto=${intf.interfaceProtocol}"

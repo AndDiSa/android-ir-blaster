@@ -11,6 +11,10 @@ internal object UsbDeviceAccess {
 
     @Synchronized fun isOwned(deviceName: String) = owners.containsKey(deviceName)
 
+    @Synchronized fun forceRelease(deviceName: String) {
+        owners.remove(deviceName)
+    }
+
     fun borrow(deviceName: String): UsbIrTransmitter.AutomationLease? {
         val supplier = synchronized(this) { owners[deviceName]?.borrow }
         return supplier?.invoke()

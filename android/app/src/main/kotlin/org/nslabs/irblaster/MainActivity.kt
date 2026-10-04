@@ -56,6 +56,86 @@ class MainActivity : FlutterActivity() {
 
     private var currentTxType: TxType = TxType.INTERNAL
     private var autoSwitchEnabled: Boolean = false
+    private var isActivityStarted = false
+    private var isActivityForeground = false
+    private val daemonExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var rootDaemonSocket: java.net.Socket? = null
+    @Volatile private var rootDaemonWriter: java.io.OutputStream? = null
+    @Volatile private var lastRootDaemonState: String? = null
+    @Volatile private var isPermissionRequestPending = false
+    @Volatile private var pendingPermissionDevice: UsbDevice? = null
+    private var discoveryRetryCount = 0
+
+    private val deviceDiscoveryRunnable: Runnable = Runnable {
+        if (!isActivityForeground) return@Runnable
+        val current = usbTransmitter
+        if (current != null && !current.isClosed) {
+            discoveryRetryCount = 0
+            setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
+            refreshUsbStateSnapshot()
+            emitTxStatus("device_discovery_already_open")
+            return@Runnable
+        }
+
+        val disc = usbDiscovery ?: return@Runnable
+        val mgr = usbManager ?: return@Runnable
+        val dev = disc.scanSupported().firstOrNull()
+
+        if (dev == null) {
+            discoveryRetryCount = 0
+            setUsbState(UsbAvailabilityState.NO_DEVICE, "No supported USB IR dongle is attached.")
+            refreshUsbStateSnapshot()
+            emitTxStatus("device_discovery_no_device")
+            return@Runnable
+        }
+
+        if (!mgr.hasPermission(dev)) {
+            discoveryRetryCount = 0
+            setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
+            refreshUsbStateSnapshot()
+            emitTxStatus("device_discovery_permission_required")
+            requestUsbDevicePermission(dev)
+        } else {
+            val liveDev = mgr.deviceList[dev.deviceName] ?: dev
+            val opened = openUsbDevice(liveDev)
+            if (opened != null) {
+                discoveryRetryCount = 0
+                usbTransmitter = opened
+                setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
+                applyAutoSwitchIfEnabled("device_discovery_opened")
+                refreshUsbStateSnapshot()
+                emitTxStatus("device_discovery_permitted")
+            } else {
+                if (discoveryRetryCount < 2) {
+                    discoveryRetryCount++
+                    Log.i(TAG, "Device open returned null (kernel may still be binding), retrying in 300ms (attempt $discoveryRetryCount)...")
+                    mainHandler.removeCallbacks(deviceDiscoveryRunnable)
+                    mainHandler.postDelayed(deviceDiscoveryRunnable, 300L)
+                    return@Runnable
+                }
+                discoveryRetryCount = 0
+                setUsbState(
+                    UsbAvailabilityState.OPEN_FAILED,
+                    "USB permission is granted, but the dongle could not be initialized."
+                )
+                refreshUsbStateSnapshot()
+                emitTxStatus("device_discovery_permitted")
+            }
+        }
+    }
+
+    private val permissionTimeoutRunnable = Runnable {
+        if (isPermissionRequestPending) {
+            Log.w(TAG, "USB permission request timed out (no system broadcast received)")
+            isPermissionRequestPending = false
+            pendingPermissionDevice = null
+            if (!isActivityForeground) {
+                releaseDaemon()
+            }
+            refreshUsbStateSnapshot()
+            emitTxStatus("usb_permission_timeout")
+        }
+    }
     private var openOnUsbAttachEnabled: Boolean = false
 
     private var irManager: ConsumerIrManager? = null
@@ -222,8 +302,11 @@ class MainActivity : FlutterActivity() {
         }
 
         usbTransmitter?.let {
-            setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
-            return UsbAcquireResult(it, UsbAvailabilityState.READY)
+            if (!it.isClosed) {
+                setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
+                return UsbAcquireResult(it, UsbAvailabilityState.READY)
+            }
+            usbTransmitter = null
         }
 
         val disc = usbDiscovery
@@ -246,12 +329,13 @@ class MainActivity : FlutterActivity() {
         if (!mgr.hasPermission(dev)) {
             setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
             if (requestPermissionIfNeeded) {
-                disc.requestPermission(dev)
+                requestUsbDevicePermission(dev)
             }
             return UsbAcquireResult(null, UsbAvailabilityState.PERMISSION_REQUIRED)
         }
 
-        val opened = openUsbDevice(dev)
+        val liveDev = mgr.deviceList[dev.deviceName] ?: dev
+        val opened = openUsbDevice(liveDev)
         if (opened != null) {
             usbTransmitter = opened
             setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
@@ -346,28 +430,9 @@ class MainActivity : FlutterActivity() {
                         TAG,
                         "USB attached vid=0x${dev.vendorId.toString(16)} pid=0x${dev.productId.toString(16)} name=${dev.productName}"
                     )
-                    if (UsbDeviceFilter.isSupported(dev)) {
-                        val mgr = usbManager
-                        val disc = usbDiscovery
-                        if (mgr != null && disc != null) {
-                            if (!mgr.hasPermission(dev)) {
-                                setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
-                                Log.i(TAG, "Requesting USB permission on attach...")
-                                disc.requestPermission(dev)
-                            } else {
-                                val opened = openUsbDevice(dev)
-                                if (opened != null) {
-                                    usbTransmitter = opened
-                                    setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
-                                } else {
-                                    setUsbState(
-                                        UsbAvailabilityState.OPEN_FAILED,
-                                        "USB permission is granted, but the dongle could not be initialized."
-                                    )
-                                }
-                                applyAutoSwitchIfEnabled("usb_attached_permitted")
-                            }
-                        }
+                    if (UsbDeviceFilter.isSupported(dev) && isActivityForeground) {
+                        mainHandler.removeCallbacks(deviceDiscoveryRunnable)
+                        mainHandler.postDelayed(deviceDiscoveryRunnable, 400L)
                     }
                     emitTxStatus("usb_attached")
                     emitTxStatusDelayed("usb_attached_delayed", 350L)
@@ -380,9 +445,15 @@ class MainActivity : FlutterActivity() {
                         "USB detached vid=0x${dev.vendorId.toString(16)} pid=0x${dev.productId.toString(16)}"
                     )
                     if (UsbDeviceFilter.hasKnownVidPid(dev)) {
+                        if (pendingPermissionDevice?.deviceName == dev.deviceName) {
+                            isPermissionRequestPending = false
+                            pendingPermissionDevice = null
+                            mainHandler.removeCallbacks(permissionTimeoutRunnable)
+                        }
                         usbTransmitter?.closeSafely()
                         usbTransmitter = null
                     }
+                    setUsbState(UsbAvailabilityState.NO_DEVICE, "No supported USB IR dongle is attached.")
                     refreshUsbStateSnapshot()
                     applyAutoSwitchIfEnabled("usb_detached")
                     emitTxStatus("usb_detached")
@@ -396,6 +467,10 @@ class MainActivity : FlutterActivity() {
                         TAG,
                         "USB permission result granted=$granted dev=${dev?.productName} vid=0x${dev?.vendorId?.toString(16)} pid=0x${dev?.productId?.toString(16)}"
                     )
+                    isPermissionRequestPending = false
+                    pendingPermissionDevice = null
+                    mainHandler.removeCallbacks(permissionTimeoutRunnable)
+
                     if (!granted || dev == null || !UsbDeviceFilter.isSupported(dev)) {
                         usbTransmitter?.closeSafely()
                         usbTransmitter = null
@@ -405,7 +480,9 @@ class MainActivity : FlutterActivity() {
                         emitTxStatusDelayed("usb_permission_denied_delayed", 350L)
                         return
                     }
-                    val opened = openUsbDevice(dev)
+
+                    val liveDev = usbManager?.deviceList?.get(dev.deviceName) ?: dev
+                    val opened = openUsbDevice(liveDev)
                     if (opened != null) {
                         usbTransmitter = opened
                         setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
@@ -494,10 +571,6 @@ class MainActivity : FlutterActivity() {
         }
 
         registerUsbReceiver()
-        requestUsbPermissionIfDongleAlreadyAttached()
-
-        openUsbIfPermitted()?.let { usbTransmitter = it }
-        applyAutoSwitchIfEnabled("startup")
 
         if (!internalAvailable() && usbTransmitter != null && currentTxType == TxType.INTERNAL) {
             currentTxType = TxType.USB
@@ -956,6 +1029,143 @@ class MainActivity : FlutterActivity() {
         captureInitialShortcutIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityStarted = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityForeground = true
+        val disc = usbDiscovery
+        val mgr = usbManager
+        val dev = disc?.scanSupported()?.firstOrNull()
+
+        if (dev != null) {
+            Log.i(TAG, "onResume: Supported USB dongle already detected. Keeping daemon awake...")
+            keepDaemonAwake()
+            if (mgr != null && !mgr.hasPermission(dev)) {
+                requestUsbDevicePermission(dev)
+            } else if (mgr != null) {
+                val liveDev = mgr.deviceList[dev.deviceName] ?: dev
+                val opened = openUsbDevice(liveDev)
+                if (opened != null) {
+                    usbTransmitter = opened
+                    setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
+                    applyAutoSwitchIfEnabled("resume_already_permitted")
+                }
+            }
+        } else {
+            Log.i(TAG, "onResume: No dongle detected initially. Enabling USB bus power via daemon...")
+            keepDaemonAwake()
+            mainHandler.removeCallbacks(deviceDiscoveryRunnable)
+            mainHandler.postDelayed(deviceDiscoveryRunnable, 700L)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!isPermissionRequestPending) {
+            isActivityForeground = false
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        isActivityStarted = false
+        isActivityForeground = false
+        mainHandler.removeCallbacks(deviceDiscoveryRunnable)
+        if (isPermissionRequestPending) {
+            Log.i(TAG, "onStop: USB permission request is in flight; keeping USB connection awake.")
+            return
+        }
+        usbTransmitter?.closeSafely()
+        usbTransmitter = null
+        refreshUsbStateSnapshot()
+        emitTxStatus("app_stopped")
+        Log.i(TAG, "onStop: releasing root daemon connection (powers off USB bus)...")
+        releaseDaemon()
+    }
+
+    private fun keepDaemonAwake(onDone: (() -> Unit)? = null) {
+        // LineageOS custom build integration: The app connects to a local
+        // socket daemon on port 19850 to signal USB power state.
+        // The socket connection MUST be kept open while the app is foregrounded;
+        // when the socket closes, the daemon unbinds the IR dongle to save battery.
+        daemonExecutor.execute {
+            val sock = rootDaemonSocket
+            if (sock != null && !sock.isClosed && sock.isConnected) {
+                // Connection is already active and dongle is already awake; do not re-send "1".
+                if (onDone != null) mainHandler.post(onDone)
+                return@execute
+            }
+
+            try {
+                val newSock = java.net.Socket("127.0.0.1", 19850).apply {
+                    tcpNoDelay = true
+                    soTimeout = 0 // Held open as long as the app is foregrounded
+                }
+                val writer = newSock.getOutputStream()
+                writer.write("1\n".toByteArray(Charsets.UTF_8))
+                writer.flush()
+                rootDaemonSocket = newSock
+                rootDaemonWriter = writer
+                lastRootDaemonState = "1"
+                Log.i(TAG, "keepDaemonAwake: connected to root daemon and sent '1' (socket held open)")
+
+                val inStream = newSock.getInputStream()
+                Thread({
+                    val buf = ByteArray(64)
+                    try {
+                        while (true) {
+                            val r = inStream.read(buf)
+                            if (r < 0) break
+                        }
+                    } catch (_: Throwable) {}
+                    if (rootDaemonSocket === newSock) {
+                        Log.i(TAG, "Root daemon socket closed remotely by daemon")
+                        rootDaemonSocket = null
+                        rootDaemonWriter = null
+                        lastRootDaemonState = null
+                    }
+                }, "ir-daemon-listener").apply { isDaemon = true }.start()
+            } catch (t: Throwable) {
+                Log.w(TAG, "keepDaemonAwake failed: ${t.message}")
+                try { rootDaemonSocket?.close() } catch (_: Throwable) {}
+                rootDaemonSocket = null
+                rootDaemonWriter = null
+                lastRootDaemonState = null
+            }
+            if (onDone != null) {
+                mainHandler.post(onDone)
+            }
+        }
+    }
+
+    private fun releaseDaemon(onDone: (() -> Unit)? = null) {
+        daemonExecutor.execute {
+            try {
+                rootDaemonWriter?.write("0\n".toByteArray(Charsets.UTF_8))
+                rootDaemonWriter?.flush()
+                Log.i(TAG, "releaseDaemon: sent '0' to root daemon")
+            } catch (t: Throwable) {
+                Log.d(TAG, "releaseDaemon write error: ${t.message}")
+            }
+            try {
+                rootDaemonWriter?.close()
+            } catch (_: Throwable) {}
+            try {
+                rootDaemonSocket?.close()
+            } catch (_: Throwable) {}
+            rootDaemonSocket = null
+            rootDaemonWriter = null
+            lastRootDaemonState = "0"
+            if (onDone != null) {
+                mainHandler.post(onDone)
+            }
+        }
+    }
+
     private fun handleControlIntent(intent: Intent?) {
         val id = intent?.getStringExtra(DeviceControlsService.EXTRA_CONTROL_BUTTON_ID) ?: return
         dispatchControlButton(id)
@@ -1025,6 +1235,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(permissionTimeoutRunnable)
+        isPermissionRequestPending = false
+        pendingPermissionDevice = null
         appUpdates?.close()
         appUpdates = null
         remoteSharing?.close()
@@ -1051,6 +1264,8 @@ class MainActivity : FlutterActivity() {
         usbTransmitter = null
         audio1Tx.stop()
         audio2Tx.stop()
+        releaseDaemon()
+        daemonExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -1068,30 +1283,76 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun requestUsbDevicePermission(dev: UsbDevice) {
+        val disc = usbDiscovery ?: return
+        if (isPermissionRequestPending && pendingPermissionDevice?.deviceName == dev.deviceName) {
+            Log.i(TAG, "USB permission already requested for device ${dev.deviceName}, skipping duplicate request.")
+            return
+        }
+        isPermissionRequestPending = true
+        pendingPermissionDevice = dev
+        setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
+        Log.i(TAG, "Requesting USB permission for ${dev.productName ?: dev.deviceName}...")
+
+        mainHandler.removeCallbacks(permissionTimeoutRunnable)
+        mainHandler.postDelayed(permissionTimeoutRunnable, 25000L)
+
+        try {
+            disc.requestPermission(dev)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to request USB permission: ${t.message}", t)
+            isPermissionRequestPending = false
+            pendingPermissionDevice = null
+            mainHandler.removeCallbacks(permissionTimeoutRunnable)
+        }
+    }
+
     private fun requestUsbPermissionIfDongleAlreadyAttached() {
         val mgr = usbManager ?: return
         val disc = usbDiscovery ?: return
         val dev = disc.scanSupported().firstOrNull() ?: return
         if (!mgr.hasPermission(dev)) {
-            setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
-            Log.i(TAG, "Supported USB dongle already attached; requesting permission now...")
-            disc.requestPermission(dev)
+            requestUsbDevicePermission(dev)
         } else {
             setUsbState(UsbAvailabilityState.PERMISSION_GRANTED, "USB permission is granted for the attached dongle.")
             Log.i(TAG, "Supported USB dongle already attached and already permitted.")
         }
     }
 
-    private fun openUsbDevice(device: UsbDevice): UsbIrTransmitter? {
-        // Repeated attach/permission events must not try to claim our own active session.
-        usbTransmitter?.let { if (it.device == device) return it }
+    @Synchronized
+    private fun openUsbDevice(device: UsbDevice, maxAttempts: Int = 3): UsbIrTransmitter? {
+        val current = usbTransmitter
+        if (current != null) {
+            if (current.device.deviceName == device.deviceName && !current.isClosed) {
+                return current
+            }
+            current.closeSafely()
+            usbTransmitter = null
+        }
+
+        // If no active session or learner is holding the device, release any stale reservation
+        if (usbLearner == null && UsbDeviceAccess.isOwned(device.deviceName)) {
+            Log.w(TAG, "Releasing stale UsbDeviceAccess reservation for ${device.deviceName}")
+            UsbDeviceAccess.forceRelease(device.deviceName)
+        }
+
         val disc = usbDiscovery ?: return null
-        val tx = disc.openTransmitter(device)
-        if (tx != null) {
-            Log.i(
-                TAG,
-                "USB transmitter opened for ${device.productName} (vid=0x${device.vendorId.toString(16)} pid=0x${device.productId.toString(16)})"
-            )
+        val liveDevice = usbManager?.deviceList?.get(device.deviceName) ?: device
+
+        var tx: UsbIrTransmitter? = null
+        for (attempt in 1..maxAttempts) {
+            tx = disc.openTransmitter(liveDevice)
+            if (tx != null) {
+                Log.i(
+                    TAG,
+                    "USB transmitter opened on attempt $attempt for ${liveDevice.productName} (vid=0x${liveDevice.vendorId.toString(16)} pid=0x${liveDevice.productId.toString(16)})"
+                )
+                break
+            }
+            if (attempt < maxAttempts) {
+                Log.i(TAG, "openTransmitter returned null on attempt $attempt, waiting 120ms before retry...")
+                android.os.SystemClock.sleep(120L)
+            }
         }
         return tx
     }
@@ -1518,7 +1779,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (!mgr.hasPermission(dev)) {
-            disc.requestPermission(dev)
+            requestUsbDevicePermission(dev)
             result.error("USB_PERMISSION_REQUIRED", "USB permission is required for the attached dongle.", null)
             return
         }
@@ -1827,7 +2088,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (!mgr.hasPermission(dev)) {
-            disc.requestPermission(dev)
+            requestUsbDevicePermission(dev)
             result.error("USB_PERMISSION_REQUIRED", "USB permission is required for the attached dongle.", null)
             return
         }
@@ -1891,13 +2152,16 @@ class MainActivity : FlutterActivity() {
         }
         val devices = disc.scanSupported()
         if (devices.isEmpty()) {
-            setUsbState(UsbAvailabilityState.NO_DEVICE, "No supported USB IR dongle is attached.")
-            result.success(false)
+            keepDaemonAwake()
+            mainHandler.removeCallbacks(deviceDiscoveryRunnable)
+            mainHandler.postDelayed(deviceDiscoveryRunnable, 600L)
+            result.success(true)
             return
         }
         val dev = devices.first()
         if (mgr.hasPermission(dev)) {
-            val opened = openUsbDevice(dev)
+            val liveDev = mgr.deviceList[dev.deviceName] ?: dev
+            val opened = openUsbDevice(liveDev)
             if (opened != null) {
                 usbTransmitter = opened
                 setUsbState(UsbAvailabilityState.READY, "USB dongle is connected and initialized.")
@@ -1917,8 +2181,7 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
-        setUsbState(UsbAvailabilityState.PERMISSION_REQUIRED, "USB permission is required for the attached dongle.")
-        disc.requestPermission(dev)
+        requestUsbDevicePermission(dev)
         emitTxStatus("usb_scan_request")
         emitTxStatusDelayed("usb_scan_request_delayed", 350L)
         result.success(true)
